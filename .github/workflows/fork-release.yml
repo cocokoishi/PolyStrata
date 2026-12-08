@@ -1,4 +1,4 @@
-name: Fork binary release (Windows and Linux)
+name: Fork binary release (including strata-poly)
 on:
   workflow_dispatch:
   push:
@@ -68,6 +68,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
       - uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: ${{ matrix.cuda }}
@@ -116,6 +119,13 @@ jobs:
         run: |
           set -euxo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # The distro ROCm layout differs from TheRock's wheel layout.
+          if [[ ! -f "$HP/lib/llvm/amdgcn/bitcode/ocml.bc" ]]; then
+            bitcode="$(find -L "$HP" -name ocml.bc -print -quit)"
+            test -n "$bitcode"
+            mkdir -p "$HP/lib/llvm/amdgcn"
+            ln -sfn "$(dirname "$bitcode")" "$HP/lib/llvm/amdgcn/bitcode"
+          fi
           export COMMIT="$(git rev-parse HEAD)"
           export PKGVER="$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)"
           test -n "$PKGVER"
@@ -183,7 +193,7 @@ jobs:
       - name: Install Intel oneAPI
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build patchelf wget gpg
+          sudo apt-get install -y ninja-build patchelf wget gpg ocl-icd-libopencl1 libze1
           wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | sudo gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
           echo 'deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main' | sudo tee /etc/apt/sources.list.d/oneAPI.list
           sudo apt-get update
@@ -238,9 +248,131 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  poly-linux:
+    name: strata-poly / ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    container: nvidia/cuda:${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-x64-cuda13, runner: ubuntu-24.04, image: '13.0.2-devel-ubuntu24.04', toolkit: 13, archs: '75;80;86;89;120', platform: linux-x64}
+          - {name: linux-x64-cuda12-t4, runner: ubuntu-24.04, image: '12.9.1-devel-ubuntu24.04', toolkit: 12, archs: '75', platform: linux-x64}
+          - {name: linux-arm64-cuda13, runner: ubuntu-24.04-arm, image: '13.0.2-devel-ubuntu24.04', toolkit: 13, archs: '121', platform: linux-arm64}
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build python3 binutils patchelf
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the actual strata-poly engine and its vision reader
+        shell: bash
+        env:
+          ARCHS: ${{ matrix.archs }}
+          TOOLKIT: ${{ matrix.toolkit }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          real="$(printf '%s' "$ARCHS" | sed 's/;/\-real;/g')-real"
+          cmake -G Ninja -S engine -B build-poly -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_BUILD_POLY=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
+            -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON \
+            "-DCMAKE_CUDA_ARCHITECTURES=$real"
+          cmake --build build-poly --target strata-poly -j 2
+          cmake -G Ninja -S terminal/tools/vision -B build-poly-vision -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON "-DCMAKE_CUDA_ARCHITECTURES=$real"
+          cmake --build build-poly-vision --target strata-vision -j 2
+          mkdir -p poly-stage release
+          install -m 755 build-poly/strata-poly poly-stage/strata-poly
+          install -m 755 build-poly-vision/bin/strata-vision poly-stage/strata-vision
+          # Validate real GPU cubins in BOTH executables, not just the CMake setting.
+          for bin in strata-poly strata-vision; do
+            readelf -h "poly-stage/$bin"
+            cuobjdump --list-elf "poly-stage/$bin" > "$bin.cubins.txt"
+            for arch in ${ARCHS//;/ }; do
+              grep -q "sm_$arch" "$bin.cubins.txt"
+            done
+            # CUDA's driver is supplied by the target GPU host, never shipped as a stub.
+            ldd "poly-stage/$bin" | tee "$bin.ldd.txt"
+            if grep 'not found' "$bin.ldd.txt" | grep -v 'libcuda.so.1'; then exit 1; fi
+          done
+          patchelf --set-rpath '$ORIGIN' poly-stage/strata-poly
+          patchelf --set-rpath '$ORIGIN' poly-stage/strata-vision
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'terminal')
+          import setup
+          toolkit = int(os.environ['TOOLKIT'])
+          archs = [int(x) for x in os.environ['ARCHS'].split(';')]
+          meta = dict(source='release', version=setup.source_version(), archs=archs,
+                      cuda='13.0' if toolkit == 13 else '12.9', toolkit=toolkit,
+                      src=setup.source_hash(setup.ENGINE_SOURCES),
+                      vision='gpu', vision_src=setup.source_hash(setup.VISION_SOURCES),
+                      commit=os.environ['GITHUB_SHA'], portable=True)
+          Path('poly-stage/BUILD.json').write_text(json.dumps(meta, indent=2))
+          asset = setup.poly_asset() if os.environ['TARGET'] == 'linux-x64-cuda13' else (
+              'strata-poly-' + os.environ['TARGET'] + '-' +
+              setup.source_hash(setup.ENGINE_SOURCES + setup.VISION_SOURCES) + '.tar.gz')
+          Path('poly-asset-name.txt').write_text(asset)
+          PY
+          asset="$(cat poly-asset-name.txt)"
+          tar -czf "release/$asset" -C poly-stage strata-poly strata-vision BUILD.json
+          tar -tzf "release/$asset" | tee poly-archive-members.txt
+          grep -Fx strata-poly poly-archive-members.txt
+          grep -Fx strata-vision poly-archive-members.txt
+          grep -Fx BUILD.json poly-archive-members.txt
+          test "$(stat -c %s "release/$asset")" -lt 2147483648
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poly-${{ matrix.name }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  poly-windows-cuda:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.0.2'
+          method: network
+      - name: Compile and package strata-poly using the repository recipe
+        shell: pwsh
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+        run: |
+          python terminal/tools/make_poly_release.py "$env:RUNNER_TEMP/poly"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/poly/strata-poly-*.zip" release/ -ErrorAction Stop
+          python -c "import pathlib,zipfile; a=list(pathlib.Path('release').glob('*.zip')); assert len(a)==1; z=zipfile.ZipFile(a[0]); assert {'strata-poly.exe','strata-vision.exe','BUILD.json'} <= set(z.namelist()); assert z.testzip() is None"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poly-windows-cuda13
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
     if: ${{ always() && !cancelled() && github.repository == 'cocokoishi/PolyStrata' }}
-    needs: [cuda-linux, cuda-windows, hip-linux, hip-windows, sycl-linux, terminal]
+    needs: [cuda-linux, cuda-windows, hip-linux, hip-windows, sycl-linux, terminal, poly-linux, poly-windows-cuda]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -258,6 +390,8 @@ jobs:
           HIP_WINDOWS: ${{ needs.hip-windows.result }}
           SYCL_LINUX: ${{ needs.sycl-linux.result }}
           TERMINAL: ${{ needs.terminal.result }}
+          POLY_LINUX: ${{ needs.poly-linux.result }}
+          POLY_WINDOWS: ${{ needs.poly-windows-cuda.result }}
         shell: bash
         run: |
           set -euo pipefail
@@ -265,6 +399,20 @@ jobs:
           shopt -s nullglob
           assets=(*.zip *.tar.gz)
           if (( ${#assets[@]} == 0 )); then echo 'No successful builds; refusing empty release'; exit 1; fi
+          # Hard release gate: never repeat the original release without the T4 engine.
+          python3 - <<'PY'
+          import glob, json, tarfile
+          for pattern in ('strata-poly-linux-x64-cuda13-*.tar.gz', 'strata-poly-linux-x64-cuda12-t4-*.tar.gz'):
+              files = glob.glob(pattern)
+              assert len(files) == 1, (pattern, files)
+              with tarfile.open(files[0]) as t:
+                  members = set(t.getnames())
+                  assert {'strata-poly', 'strata-vision', 'BUILD.json'} <= members
+                  assert t.getmember('strata-poly').size > 0
+                  assert t.getmember('strata-poly').mode & 0o111
+                  meta = json.load(t.extractfile('BUILD.json'))
+                  assert 75 in meta['archs'] and meta['commit'] == __import__('os').environ['GITHUB_SHA']
+          PY
           sha256sum "${assets[@]}" > SHA256SUMS
           tag="fork-build-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID"
           {
@@ -273,8 +421,8 @@ jobs:
             echo "Actions: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo 'Build and packaging only; real GPU inference is not qualified. macOS excluded.'
             echo 'Matrix results (failure means one or more variants failed):'
-            printf -- '- %s\n' "Linux CUDA: $CUDA_LINUX" "Windows CUDA: $CUDA_WINDOWS" "Linux HIP: $HIP_LINUX" "Windows HIP: $HIP_WINDOWS" "Linux SYCL: $SYCL_LINUX" "Terminal: $TERMINAL"
-            echo 'Only successfully built and packaged assets are attached. Check SHA256SUMS.'
+            printf -- '- %s\n' "Linux CUDA: $CUDA_LINUX" "Windows CUDA: $CUDA_WINDOWS" "Linux HIP: $HIP_LINUX" "Windows HIP: $HIP_WINDOWS" "Linux SYCL: $SYCL_LINUX" "Terminal: $TERMINAL" "Linux strata-poly: $POLY_LINUX" "Windows CUDA strata-poly: $POLY_WINDOWS"
+            echo 'Includes verified strata-poly for T4 SM75 in CUDA 12.9 and 13.0 builds. CUDA runtime libraries and compatible GPU drivers are required on the target; no GPU inference test was performed. Only successfully built and packaged assets are attached. Check SHA256SUMS.'
           } > ../release-notes.md
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
